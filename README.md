@@ -119,14 +119,14 @@ Concurrent searches use one context per thread.
 ## Verification
 
 ```sh
-odin check . -no-entry-point
-odin test .
+hw-odin check . -no-entry-point
+hw-odin test .
 ```
 
 Run the optional query benchmark with:
 
 ```sh
-odin test . -o:speed \
+hw-odin test . -o:speed \
   -define:MATCH_SORTER_BENCHMARK=true \
   -define:ODIN_TEST_NAMES=prepared_query_benchmark \
   -define:ODIN_TEST_THREADS=1
