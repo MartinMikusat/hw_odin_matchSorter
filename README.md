@@ -2,12 +2,6 @@
 
 An Odin-native fuzzy ranking library derived from Kent C. Dodds' [`match-sorter`](https://github.com/kentcdodds/match-sorter).
 
-## AI-assisted development disclosure
-
-Models used:
-
-- **GPT-5.6-Sol**
-
 The package searches typed slices through borrowed strings.
 It returns original item indices, copied items, or owned rank metadata.
 
