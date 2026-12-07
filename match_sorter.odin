@@ -155,9 +155,9 @@ match_indices :: proc(
 	options: Options(T),
 	allocator := context.allocator,
 ) -> ([]int, Search_Error) {
+	scratch := search_scratch_allocator(search)
 	temp := mem_virtual.arena_temp_begin(&search.scratch)
 	defer mem_virtual.arena_temp_end(temp)
-	scratch := search_scratch_allocator(search)
 	search_temp_allocator_guard(scratch)
 	ranked, search_error := rank_items(items, query, options, scratch)
 	if search_error != .None {return nil, search_error}
@@ -174,9 +174,9 @@ match_indices_into :: proc(
 	result: ^[dynamic]int,
 ) -> Search_Error {
 	assert(result != nil, "Result buffer must not be nil")
+	scratch := search_scratch_allocator(search)
 	temp := mem_virtual.arena_temp_begin(&search.scratch)
 	defer mem_virtual.arena_temp_end(temp)
-	scratch := search_scratch_allocator(search)
 	search_temp_allocator_guard(scratch)
 	ranked, search_error := rank_items(items, query, options, scratch)
 	if search_error != .None {return search_error}
@@ -207,9 +207,9 @@ match_with_rank_info :: proc(
 	options: Options(T),
 	allocator := context.allocator,
 ) -> (Ranked_Result, Search_Error) {
+	scratch := search_scratch_allocator(search)
 	temp := mem_virtual.arena_temp_begin(&search.scratch)
 	defer mem_virtual.arena_temp_end(temp)
-	scratch := search_scratch_allocator(search)
 	search_temp_allocator_guard(scratch)
 	ranked, search_error := rank_items(items, query, options, scratch)
 	if search_error != .None {return {}, search_error}
@@ -234,6 +234,8 @@ rank_items :: proc(
 	if !valid_utf8(query) {return nil, .Invalid_UTF8}
 	prepared_query := prepare_query(query, context.temp_allocator)
 	ranked := make([dynamic]Ranked_Index, 0, len(items), allocator)
+	succeeded := false
+	defer if !succeeded {delete(ranked)}
 	threshold := MATCHES
 	if options.has_threshold {threshold = options.threshold}
 
@@ -261,6 +263,7 @@ rank_items :: proc(
 						extracted.single,
 						&prepared_query,
 						key.attributes,
+						threshold,
 						flattened_key_index,
 						&best,
 					)
@@ -272,6 +275,7 @@ rank_items :: proc(
 							value,
 							&prepared_query,
 							key.attributes,
+							threshold,
 							flattened_key_index,
 							&best,
 						)
@@ -300,6 +304,7 @@ rank_items :: proc(
 	} else {
 		stable_sort(ranked[:], items, options.base_sort, allocator)
 	}
+	succeeded = true
 	return ranked[:], .None
 }
 
@@ -307,6 +312,7 @@ consider_ranking :: proc(
 	value: string,
 	query: ^Prepared_Query,
 	attributes: Key_Attributes,
+	default_threshold: Ranking,
 	key_index: int,
 	best: ^Ranking_Info,
 ) {
@@ -315,6 +321,10 @@ consider_ranking :: proc(
 		rank = attributes.min_ranking
 	} else if attributes.has_max && rank > attributes.max_ranking {
 		rank = attributes.max_ranking
+	}
+	key_threshold := attributes.threshold if attributes.has_threshold else default_threshold
+	if rank < key_threshold {
+		return
 	}
 	if rank > best.rank {
 		best^ = {
@@ -335,6 +345,7 @@ stable_sort :: proc(
 ) {
 	if len(ranked) < 2 {return}
 	buffer := make([]Ranked_Index, len(ranked), allocator)
+	defer delete(buffer, allocator)
 	source := ranked
 	destination := buffer
 	width := 1
@@ -408,12 +419,11 @@ get_match_ranking_prepared :: proc(
 	test_value: string,
 	query: ^Prepared_Query,
 ) -> Ranking {
-	test_runes := utf8.string_to_runes(test_value, context.temp_allocator)
-	if len(query.lower_runes) > len(test_runes) {return NO_MATCH}
+	if len(query.lower_runes) > utf8.rune_count_in_string(test_value) {return NO_MATCH}
 	if test_value == query.original {return CASE_SENSITIVE_EQUAL}
 
 	lower_test := strings.to_lower(test_value, context.temp_allocator)
-	test_runes = utf8.string_to_runes(lower_test, context.temp_allocator)
+	test_runes := utf8.string_to_runes(lower_test, context.temp_allocator)
 	needle_runes := query.lower_runes
 	first := index_of_runes(test_runes, needle_runes, 0)
 	if len(test_runes) == len(needle_runes) && first == 0 {return EQUAL}
@@ -477,7 +487,7 @@ get_acronym :: proc(
 }
 
 get_closeness_ranking :: proc(test, needle: []rune) -> Ranking {
-	if len(needle) == 0 {return NO_MATCH}
+	if len(needle) < 2 {return NO_MATCH}
 	matched := 0
 	find := proc(
 		match: rune,
