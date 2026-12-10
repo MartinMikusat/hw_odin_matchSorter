@@ -653,3 +653,25 @@ hundred_thousand_items_reuse_scratch_test :: proc(t: ^testing.T) {
 		committed_after_first,
 	)
 }
+
+@(test)
+remove_accents_and_fast_rank_primitives :: proc(t: ^testing.T) {
+	buf: [64]u8
+	normalized, ok := remove_accents_into("Žilina-Čadca Café Æther", buf[:])
+	testing.expect(t, ok)
+	testing.expect_value(t, normalized, "Zilina-Cadca Cafe AEther")
+
+	small: [4]u8
+	_, small_ok := remove_accents_into("Žilina", small[:])
+	testing.expect(t, !small_ok)
+
+	testing.expect_value(t, rank_value("Alpha", "Alpha"), CASE_SENSITIVE_EQUAL)
+	testing.expect_value(t, rank_value("Alpha", "alpha"), EQUAL)
+	testing.expect_value(t, rank_value("Alpha Beta", "alp"), STARTS_WITH)
+	testing.expect_value(t, rank_value("Alpha Beta", "bet"), WORD_STARTS_WITH)
+	testing.expect_value(t, rank_value("Alpha Beta", "pha"), CONTAINS)
+	testing.expect_value(t, rank_value("Alpha Beta Gamma", "abg"), ACRONYM)
+	testing.expect(t, rank_value("Alpha Beta", "abta") > MATCHES && rank_value("Alpha Beta", "abta") < ACRONYM)
+	testing.expect_value(t, rank_value("Alpha", "z"), NO_MATCH)
+	testing.expect_value(t, rank_lowered("alpha beta", "bet"), WORD_STARTS_WITH)
+}
