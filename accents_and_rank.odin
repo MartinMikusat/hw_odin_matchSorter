@@ -169,22 +169,34 @@ accent_replacement :: proc(value: rune) -> (replacement: string, mapped: bool) {
 
 // rank_value computes the match-sorter 0..7 rank of `value` against `term`.
 // ASCII inputs are folded byte-wise with zero allocations; non-ASCII inputs
-// fall back to `strings.to_lower` on `context.temp_allocator`.
+// use rune-exact ranking (stack-buffered for normal string lengths).
 rank_value :: proc(value, term: string) -> Ranking {
-	if value == term && len(term) > 0 {
+	if value == term {
 		return CASE_SENSITIVE_EQUAL
 	}
-	v, t := value, term
-	if has_non_ascii(v) || has_non_ascii(t) {
-		v = strings.to_lower(v, context.temp_allocator)
-		t = strings.to_lower(t, context.temp_allocator)
+	if len(term) == 0 {
+		return STARTS_WITH
 	}
-	return rank_lowered(v, t)
+	if !has_non_ascii(value) && !has_non_ascii(term) {
+		return rank_lowered_ascii(value, term)
+	}
+	v := strings.to_lower(value, context.temp_allocator)
+	t := strings.to_lower(term, context.temp_allocator)
+	return rank_lowered_unicode(v, t)
 }
 
 // rank_lowered computes the match-sorter rank when `value` and `term` are
-// already lower-cased (or ASCII), performing zero allocations and zero copies.
+// already lower-cased (or ASCII). Pure ASCII inputs perform zero allocations
+// and zero copies; non-ASCII inputs use rune-exact ranking.
 rank_lowered :: proc(value, term: string) -> Ranking {
+	if !has_non_ascii(value) && !has_non_ascii(term) {
+		return rank_lowered_ascii(value, term)
+	}
+	return rank_lowered_unicode(value, term)
+}
+
+@(private)
+rank_lowered_ascii :: proc(value, term: string) -> Ranking {
 	if len(term) > len(value) {
 		return NO_MATCH
 	}
@@ -210,6 +222,40 @@ rank_lowered :: proc(value, term: string) -> Ranking {
 }
 
 @(private="file")
+rank_lowered_unicode :: proc(value, term: string) -> Ranking {
+	v_count := utf8.rune_count_in_string(value)
+	t_count := utf8.rune_count_in_string(term)
+	if t_count > v_count {
+		return NO_MATCH
+	}
+	v_stack: [STACK_RUNE_LIMIT]rune
+	t_stack: [STACK_RUNE_LIMIT]rune
+	v_runes: []rune
+	t_runes: []rune
+	if v_count <= STACK_RUNE_LIMIT {
+		n := 0
+		for r in value {
+			v_stack[n] = r
+			n += 1
+		}
+		v_runes = v_stack[:n]
+	} else {
+		v_runes = utf8.string_to_runes(value, context.temp_allocator)
+	}
+	if t_count <= STACK_RUNE_LIMIT {
+		n := 0
+		for r in term {
+			t_stack[n] = r
+			n += 1
+		}
+		t_runes = t_stack[:n]
+	} else {
+		t_runes = utf8.string_to_runes(term, context.temp_allocator)
+	}
+	return rank_lowered_runes(v_runes, t_runes)
+}
+
+@(private)
 fold_ascii :: proc(value: u8) -> u8 {
 	if value >= 'A' && value <= 'Z' {
 		return value + ('a' - 'A')
@@ -217,7 +263,7 @@ fold_ascii :: proc(value: u8) -> u8 {
 	return value
 }
 
-@(private="file")
+@(private)
 has_non_ascii :: proc(value: string) -> bool {
 	for b in transmute([]u8)value {
 		if b >= 0x80 {
@@ -285,25 +331,33 @@ acronym_contains_folded :: proc(value, term: string) -> bool {
 		return true
 	}
 	for value_index in 0 ..< len(value) {
+		cur := value[value_index]
+		if cur == ' ' || cur == '-' {
+			continue
+		}
 		is_acronym_char := value_index == 0 || value[value_index - 1] == ' ' || value[value_index - 1] == '-'
-		if !is_acronym_char || fold_ascii(value[value_index]) != fold_ascii(term[0]) {
+		if !is_acronym_char || fold_ascii(cur) != fold_ascii(term[0]) {
 			continue
 		}
 		term_index := 1
+		if term_index == len(term) {
+			return true
+		}
 		for next_index in value_index + 1 ..< len(value) {
+			c := value[next_index]
+			if c == ' ' || c == '-' {
+				continue
+			}
 			if value[next_index - 1] != ' ' && value[next_index - 1] != '-' {
 				continue
 			}
-			if term_index >= len(term) || fold_ascii(value[next_index]) != fold_ascii(term[term_index]) {
+			if fold_ascii(c) != fold_ascii(term[term_index]) {
 				break
 			}
 			term_index += 1
 			if term_index == len(term) {
 				return true
 			}
-		}
-		if term_index == len(term) {
-			return true
 		}
 	}
 	return false

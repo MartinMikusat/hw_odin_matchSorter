@@ -32,6 +32,7 @@ Prepared_Query :: struct {
 	original:    string,
 	lower:       string,
 	lower_runes: []rune,
+	is_ascii:    bool,
 }
 
 Key_Attributes :: struct {
@@ -415,16 +416,64 @@ get_match_ranking :: proc(test_value, query: string) -> (Ranking, Search_Error) 
 	return get_match_ranking_prepared(test_value, &prepared_query), .None
 }
 
+STACK_RUNE_LIMIT :: 256
+
 get_match_ranking_prepared :: proc(
 	test_value: string,
 	query: ^Prepared_Query,
 ) -> Ranking {
-	if len(query.lower_runes) > utf8.rune_count_in_string(test_value) {return NO_MATCH}
 	if test_value == query.original {return CASE_SENSITIVE_EQUAL}
+	if len(query.lower_runes) == 0 {return STARTS_WITH}
 
-	lower_test := strings.to_lower(test_value, context.temp_allocator)
-	test_runes := utf8.string_to_runes(lower_test, context.temp_allocator)
-	needle_runes := query.lower_runes
+	// Fast zero-allocation ASCII path.
+	if query.is_ascii && !has_non_ascii(test_value) {
+		if len(query.lower) > len(test_value) {return NO_MATCH}
+		return rank_lowered_ascii(test_value, query.lower)
+	}
+
+	// Decode test_value to lower-cased runes using a stack buffer when possible
+	// so normal strings perform zero arena/heap allocations.
+	stack_runes: [STACK_RUNE_LIMIT]rune
+	test_runes: []rune
+	if !has_non_ascii(test_value) {
+		if len(query.lower_runes) > len(test_value) {return NO_MATCH}
+		if len(test_value) <= STACK_RUNE_LIMIT {
+			for i in 0 ..< len(test_value) {
+				stack_runes[i] = rune(fold_ascii(test_value[i]))
+			}
+			test_runes = stack_runes[:len(test_value)]
+		} else {
+			buf := make([]rune, len(test_value), context.temp_allocator)
+			for i in 0 ..< len(test_value) {
+				buf[i] = rune(fold_ascii(test_value[i]))
+			}
+			test_runes = buf
+		}
+	} else {
+		if len(query.lower_runes) > utf8.rune_count_in_string(test_value) {return NO_MATCH}
+		lower_test := strings.to_lower(test_value, context.temp_allocator)
+		lower_count := utf8.rune_count_in_string(lower_test)
+		if lower_count <= STACK_RUNE_LIMIT {
+			n := 0
+			for r in lower_test {
+				stack_runes[n] = r
+				n += 1
+			}
+			test_runes = stack_runes[:n]
+		} else {
+			test_runes = utf8.string_to_runes(lower_test, context.temp_allocator)
+		}
+	}
+
+	return rank_lowered_runes(test_runes, query.lower_runes)
+}
+
+@(private)
+rank_lowered_runes :: proc(test_runes, needle_runes: []rune) -> Ranking {
+	if len(needle_runes) > len(test_runes) {return NO_MATCH}
+	if len(needle_runes) == 0 {
+		return EQUAL if len(test_runes) == 0 else STARTS_WITH
+	}
 	first := index_of_runes(test_runes, needle_runes, 0)
 	if len(test_runes) == len(needle_runes) && first == 0 {return EQUAL}
 	if first == 0 {return STARTS_WITH}
@@ -439,8 +488,7 @@ get_match_ranking_prepared :: proc(
 		return CONTAINS
 	}
 	if len(needle_runes) == 1 {return NO_MATCH}
-	acronym := get_acronym(test_runes, context.temp_allocator)
-	if index_of_runes(acronym, needle_runes, 0) >= 0 {return ACRONYM}
+	if acronym_contains_runes(test_runes, needle_runes) {return ACRONYM}
 	return get_closeness_ranking(test_runes, needle_runes)
 }
 
@@ -453,7 +501,31 @@ prepare_query :: proc(
 		original = query,
 		lower = lower,
 		lower_runes = utf8.string_to_runes(lower, allocator),
+		is_ascii = !has_non_ascii(query) && !has_non_ascii(lower),
 	}
+}
+
+@(private)
+acronym_contains_runes :: proc(value, needle: []rune) -> bool {
+	if len(needle) == 0 {return true}
+	for i := 0; i < len(value); i += 1 {
+		cur := value[i]
+		if cur == ' ' || cur == '-' {continue}
+		prev_delim := i == 0 || value[i - 1] == ' ' || value[i - 1] == '-'
+		if !prev_delim || cur != needle[0] {continue}
+
+		matched := 1
+		if matched == len(needle) {return true}
+		for j := i + 1; j < len(value); j += 1 {
+			c := value[j]
+			if c == ' ' || c == '-' {continue}
+			if value[j - 1] != ' ' && value[j - 1] != '-' {continue}
+			if c != needle[matched] {break}
+			matched += 1
+			if matched == len(needle) {return true}
+		}
+	}
+	return false
 }
 
 index_of_runes :: proc(haystack, needle: []rune, start: int) -> int {
