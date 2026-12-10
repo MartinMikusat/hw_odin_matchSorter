@@ -2,6 +2,7 @@ package match_sorter
 
 import "core:mem"
 import "core:strings"
+import "core:unicode"
 import "core:unicode/utf8"
 import mem_virtual "core:mem/virtual"
 
@@ -96,6 +97,7 @@ search_context_init :: proc(
 	reserve_size := uint(mem.Gigabyte),
 	commit_size := uint(mem.Megabyte),
 ) -> mem.Allocator_Error {
+	if search == nil {return .Invalid_Pointer}
 	if search.initialized {return nil}
 	err := mem_virtual.arena_init_static(&search.scratch, reserve_size, commit_size)
 	if err == nil {search.initialized = true}
@@ -113,10 +115,12 @@ search_scratch_allocator :: proc(search: ^Search_Context) -> mem.Allocator {
 	return mem_virtual.arena_allocator(&search.scratch)
 }
 
+@(private)
 search_temp_allocator_guard_end :: proc(previous: mem.Allocator) {
 	context.temp_allocator = previous
 }
 
+@(private)
 @(deferred_out=search_temp_allocator_guard_end)
 search_temp_allocator_guard :: proc(scratch: mem.Allocator) -> mem.Allocator {
 	previous := context.temp_allocator
@@ -218,14 +222,25 @@ match_with_rank_info :: proc(
 		items = make([]Ranked_Index, len(ranked), allocator),
 		allocator = allocator,
 	}
+	cloned_count := 0
+	succeeded := false
+	defer if !succeeded {
+		for i in 0 ..< cloned_count {
+			delete(result.items[i].ranked_value, allocator)
+		}
+		delete(result.items, allocator)
+	}
 	for candidate, index in ranked {
 		result.items[index] = candidate
 		result.items[index].ranked_value =
 			strings.clone(candidate.ranked_value, allocator)
+		cloned_count = index + 1
 	}
+	succeeded = true
 	return result, .None
 }
 
+@(private)
 rank_items :: proc(
 	items: []$T,
 	query: string,
@@ -234,7 +249,8 @@ rank_items :: proc(
 ) -> ([]Ranked_Index, Search_Error) {
 	if !valid_utf8(query) {return nil, .Invalid_UTF8}
 	prepared_query := prepare_query(query, context.temp_allocator)
-	ranked := make([dynamic]Ranked_Index, 0, len(items), allocator)
+	initial_cap := min(len(items), 64)
+	ranked := make([dynamic]Ranked_Index, 0, initial_cap, allocator)
 	succeeded := false
 	defer if !succeeded {delete(ranked)}
 	threshold := MATCHES
@@ -250,7 +266,7 @@ rank_items :: proc(
 			}
 		} else {
 			flattened_key_index := 0
-			for key in options.keys {
+			key_loop: for key in options.keys {
 				if key.getter == nil {continue}
 				extracted := key.getter(&item)
 				#partial switch extracted.kind {
@@ -309,6 +325,7 @@ rank_items :: proc(
 	return ranked[:], .None
 }
 
+@(private)
 consider_ranking :: proc(
 	value: string,
 	query: ^Prepared_Query,
@@ -320,7 +337,8 @@ consider_ranking :: proc(
 	rank := get_match_ranking_prepared(value, query)
 	if attributes.has_min && rank < attributes.min_ranking && rank >= MATCHES {
 		rank = attributes.min_ranking
-	} else if attributes.has_max && rank > attributes.max_ranking {
+	}
+	if attributes.has_max && rank > attributes.max_ranking {
 		rank = attributes.max_ranking
 	}
 	key_threshold := attributes.threshold if attributes.has_threshold else default_threshold
@@ -338,6 +356,7 @@ consider_ranking :: proc(
 	}
 }
 
+@(private)
 stable_sort :: proc(
 	ranked: []Ranked_Index,
 	items: []$T,
@@ -345,6 +364,18 @@ stable_sort :: proc(
 	allocator: mem.Allocator,
 ) {
 	if len(ranked) < 2 {return}
+	if len(ranked) <= 32 {
+		for i := 1; i < len(ranked); i += 1 {
+			cur := ranked[i]
+			j := i - 1
+			for j >= 0 && compare_ranked(&ranked[j], &cur, items, base_sort) > 0 {
+				ranked[j + 1] = ranked[j]
+				j -= 1
+			}
+			ranked[j + 1] = cur
+		}
+		return
+	}
 	buffer := make([]Ranked_Index, len(ranked), allocator)
 	defer delete(buffer, allocator)
 	source := ranked
@@ -388,6 +419,7 @@ stable_sort :: proc(
 	if raw_data(source) != raw_data(ranked) {copy(ranked, source)}
 }
 
+@(private)
 compare_ranked :: proc(
 	a, b: ^Ranked_Index,
 	items: []$T,
@@ -416,55 +448,73 @@ get_match_ranking :: proc(test_value, query: string) -> (Ranking, Search_Error) 
 	return get_match_ranking_prepared(test_value, &prepared_query), .None
 }
 
+@(private)
 STACK_RUNE_LIMIT :: 256
 
+@(private)
+decode_lower_runes :: proc(
+	value: string,
+	stack_buf: ^[STACK_RUNE_LIMIT]rune,
+	allocator := context.temp_allocator,
+) -> []rune {
+	// Single-pass decode + lower directly into stack_buf; spill to allocator only if > STACK_RUNE_LIMIT.
+	n := 0
+	offset := 0
+	for offset < len(value) {
+		b := value[offset]
+		r: rune
+		if b < 0x80 {
+			r = rune(fold_ascii(b))
+			offset += 1
+		} else {
+			decoded, width := utf8.decode_rune(value[offset:])
+			r = unicode.to_lower(decoded)
+			offset += width
+		}
+		if n < STACK_RUNE_LIMIT {
+			stack_buf[n] = r
+			n += 1
+		} else {
+			dyn := make([dynamic]rune, STACK_RUNE_LIMIT + 1, max(STACK_RUNE_LIMIT * 2, len(value)), allocator)
+			copy(dyn[:STACK_RUNE_LIMIT], stack_buf[:])
+			dyn[STACK_RUNE_LIMIT] = r
+			for offset < len(value) {
+				nb := value[offset]
+				if nb < 0x80 {
+					append(&dyn, rune(fold_ascii(nb)))
+					offset += 1
+				} else {
+					decoded, width := utf8.decode_rune(value[offset:])
+					append(&dyn, unicode.to_lower(decoded))
+					offset += width
+				}
+			}
+			return dyn[:]
+		}
+	}
+	return stack_buf[:n]
+}
+
+@(private)
 get_match_ranking_prepared :: proc(
 	test_value: string,
 	query: ^Prepared_Query,
 ) -> Ranking {
+	if query == nil {return NO_MATCH}
 	if test_value == query.original {return CASE_SENSITIVE_EQUAL}
 	if len(query.lower_runes) == 0 {return STARTS_WITH}
 
-	// Fast zero-allocation ASCII path.
-	if query.is_ascii && !has_non_ascii(test_value) {
+	// Fast zero-allocation ASCII path (single has_non_ascii scan).
+	if query.is_ascii {
 		if len(query.lower) > len(test_value) {return NO_MATCH}
-		return rank_lowered_ascii(test_value, query.lower)
+		if !has_non_ascii(test_value) {
+			return rank_lowered_ascii(test_value, query.lower)
+		}
 	}
 
-	// Decode test_value to lower-cased runes using a stack buffer when possible
-	// so normal strings perform zero arena/heap allocations.
+	// Single-pass lower + decode into stack buffer (zero allocations up to STACK_RUNE_LIMIT).
 	stack_runes: [STACK_RUNE_LIMIT]rune
-	test_runes: []rune
-	if !has_non_ascii(test_value) {
-		if len(query.lower_runes) > len(test_value) {return NO_MATCH}
-		if len(test_value) <= STACK_RUNE_LIMIT {
-			for i in 0 ..< len(test_value) {
-				stack_runes[i] = rune(fold_ascii(test_value[i]))
-			}
-			test_runes = stack_runes[:len(test_value)]
-		} else {
-			buf := make([]rune, len(test_value), context.temp_allocator)
-			for i in 0 ..< len(test_value) {
-				buf[i] = rune(fold_ascii(test_value[i]))
-			}
-			test_runes = buf
-		}
-	} else {
-		if len(query.lower_runes) > utf8.rune_count_in_string(test_value) {return NO_MATCH}
-		lower_test := strings.to_lower(test_value, context.temp_allocator)
-		lower_count := utf8.rune_count_in_string(lower_test)
-		if lower_count <= STACK_RUNE_LIMIT {
-			n := 0
-			for r in lower_test {
-				stack_runes[n] = r
-				n += 1
-			}
-			test_runes = stack_runes[:n]
-		} else {
-			test_runes = utf8.string_to_runes(lower_test, context.temp_allocator)
-		}
-	}
-
+	test_runes := decode_lower_runes(test_value, &stack_runes, context.temp_allocator)
 	return rank_lowered_runes(test_runes, query.lower_runes)
 }
 
@@ -494,15 +544,32 @@ rank_lowered_runes :: proc(test_runes, needle_runes: []rune) -> Ranking {
 
 prepare_query :: proc(
 	query: string,
-	allocator := context.allocator,
+	allocator := context.temp_allocator,
 ) -> Prepared_Query {
 	lower := strings.to_lower(query, allocator)
+	lower_runes := utf8.string_to_runes(lower, allocator)
+	is_ascii := !has_non_ascii(query)
+	if is_ascii {
+		for r in lower_runes {
+			if r >= 0x80 {
+				is_ascii = false
+				break
+			}
+		}
+	}
 	return {
 		original = query,
 		lower = lower,
-		lower_runes = utf8.string_to_runes(lower, allocator),
-		is_ascii = !has_non_ascii(query) && !has_non_ascii(lower),
+		lower_runes = lower_runes,
+		is_ascii = is_ascii,
 	}
+}
+
+prepared_query_destroy :: proc(query: ^Prepared_Query, allocator := context.allocator) {
+	if query == nil {return}
+	delete(query.lower, allocator)
+	delete(query.lower_runes, allocator)
+	query^ = {}
 }
 
 @(private)
@@ -528,12 +595,16 @@ acronym_contains_runes :: proc(value, needle: []rune) -> bool {
 	return false
 }
 
+@(private)
 index_of_runes :: proc(haystack, needle: []rune, start: int) -> int {
 	if len(needle) == 0 {return start if start <= len(haystack) else -1}
-	for index := start; index+len(needle) <= len(haystack); index += 1 {
+	first := needle[0]
+	limit := len(haystack) - len(needle)
+	for index := start; index <= limit; index += 1 {
+		if haystack[index] != first {continue}
 		matches := true
-		for value, offset in needle {
-			if haystack[index+offset] != value {
+		for offset := 1; offset < len(needle); offset += 1 {
+			if haystack[index+offset] != needle[offset] {
 				matches = false
 				break
 			}
@@ -543,46 +614,30 @@ index_of_runes :: proc(haystack, needle: []rune, start: int) -> int {
 	return -1
 }
 
-get_acronym :: proc(
-	value: []rune,
-	allocator := context.allocator,
-) -> []rune {
-	result := make([dynamic]rune, 0, len(value), allocator)
-	previous: rune = ' '
-	for current in value {
-		previous_delimiter := previous == ' ' || previous == '-'
-		current_delimiter := current == ' ' || current == '-'
-		if previous_delimiter && !current_delimiter {append(&result, current)}
-		previous = current
-	}
-	return result[:]
-}
-
+@(private)
 get_closeness_ranking :: proc(test, needle: []rune) -> Ranking {
 	if len(needle) < 2 {return NO_MATCH}
-	matched := 0
-	find := proc(
-		match: rune,
-		value: []rune,
-		start: int,
-		matched: ^int,
-	) -> int {
-		for index := start; index < len(value); index += 1 {
-			if value[index] == match {
-				matched^ += 1
-				return index+1
+	first := -1
+	for i := 0; i < len(test); i += 1 {
+		if test[i] == needle[0] {
+			first = i
+			break
+		}
+	}
+	if first < 0 {return NO_MATCH}
+	cursor := first + 1
+	for i := 1; i < len(needle); i += 1 {
+		found := -1
+		for j := cursor; j < len(test); j += 1 {
+			if test[j] == needle[i] {
+				found = j
+				break
 			}
 		}
-		return -1
+		if found < 0 {return NO_MATCH}
+		cursor = found + 1
 	}
-	first := find(needle[0], test, 0, &matched)
-	if first < 0 {return NO_MATCH}
-	character := first
-	for index := 1; index < len(needle); index += 1 {
-		character = find(needle[index], test, character, &matched)
-		if character < 0 {return NO_MATCH}
-	}
-	spread := character-first
-	return MATCHES +
-		(Ranking(matched)/Ranking(len(needle))) / Ranking(spread)
+	spread := cursor - first - 1
+	if spread <= 0 {return NO_MATCH}
+	return MATCHES + 1.0 / Ranking(spread)
 }

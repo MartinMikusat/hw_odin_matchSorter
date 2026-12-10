@@ -55,7 +55,8 @@ fast_ascii_and_stack_unicode_paths_perform_zero_allocations :: proc(t: ^testing.
 		_ = rank_value("Alpha - Beta - Gamma", "abg")
 		_ = rank_value("Command Palette Action", "cpa")
 		_ = rank_lowered("alpha beta gamma", "bg")
-		// Already-lowered Unicode within STACK_RUNE_LIMIT must also allocate 0 bytes.
+		// Unicode rank_value and rank_lowered within STACK_RUNE_LIMIT must also allocate 0 bytes.
+		_ = rank_value("Альфа Бета Гамма", "абг")
 		_ = rank_lowered("альфа бета гамма", "абг")
 	}
 
@@ -91,18 +92,24 @@ repeated_queries_have_flat_arena_memory_pressure :: proc(t: ^testing.T) {
 	defer delete(results)
 
 	queries := [?]string{"cpa", "warmup", "zil", "žč", "113244", "аб", "z", "palette action"}
+	expected_counts := [len(queries)]int{}
 
-	// Warmup pass establishes peak arena commit.
-	for q in queries {
+	// Warmup pass establishes peak arena commit and records exact per-query hit counts.
+	for q, qi in queries {
 		testing.expect_value(t, match_indices_into(&search, items, q, options, &results), Search_Error.None)
 		testing.expect_value(t, search.scratch.total_used, uint(0))
+		expected_counts[qi] = len(results)
 	}
+	testing.expect_value(t, expected_counts[0], 1000) // "cpa": 500 acronym + 500 closeness ("quiCk jumP flAsh")
+	testing.expect_value(t, expected_counts[3], 500) // "žč"
+	testing.expect_value(t, expected_counts[5], 500) // "аб"
 	committed_after_warmup := search.scratch.curr_block.committed
 
-	// 200 sustained queries must not grow committed memory or leave residual usage.
+	// 200 sustained queries must not grow committed memory, leave residual usage, or drift in results.
 	for iter in 0 ..< 200 {
-		q := queries[iter % len(queries)]
-		testing.expect_value(t, match_indices_into(&search, items, q, options, &results), Search_Error.None)
+		qi := iter % len(queries)
+		testing.expect_value(t, match_indices_into(&search, items, queries[qi], options, &results), Search_Error.None)
+		testing.expect_value(t, len(results), expected_counts[qi])
 		testing.expect_value(t, search.scratch.total_used, uint(0))
 	}
 	testing.expect_value(t, search.scratch.curr_block.committed, committed_after_warmup)
@@ -120,7 +127,7 @@ throughput_benchmarks_suite :: proc(t: ^testing.T) {
 	defer delete(items)
 	for &item, i in items {
 		if i % 100 == 0 {
-			item.values = {"command palette action", "voice warmup routine", "charger station alpha", "exercise playback control"}
+			item.values = {"command palette action", "žltý warmup 😀 routine", "charger station alpha", "exercise playback control"}
 		} else {
 			item.values = {"voice warmup routine", "timed transcript segment", "background worker pool", "exercise playback control"}
 		}
@@ -135,13 +142,15 @@ throughput_benchmarks_suite :: proc(t: ^testing.T) {
 	RUNS :: 10
 	for _ in 0 ..< RUNS {
 		testing.expect_value(t, match_indices_into(&search, items, "cpa", options, &results), Search_Error.None)
+		testing.expect(t, len(results) > 0)
 	}
 	ascii_ns := time.duration_nanoseconds(time.since(t0)) / RUNS
 
-	// 2. Unicode query over 10k items x 4 values
+	// 2. Unicode query over 10k items x 4 values (100 matches)
 	t1 := time.now()
 	for _ in 0 ..< RUNS {
 		testing.expect_value(t, match_indices_into(&search, items, "žltý warmup 😀", options, &results), Search_Error.None)
+		testing.expect_value(t, len(results), 100)
 	}
 	unicode_ns := time.duration_nanoseconds(time.since(t1)) / RUNS
 
@@ -157,6 +166,7 @@ throughput_benchmarks_suite :: proc(t: ^testing.T) {
 				}
 			}
 		}
+		testing.expect_value(t, hits, 10200)
 	}
 	direct_ns := time.duration_nanoseconds(time.since(t2)) / RUNS
 

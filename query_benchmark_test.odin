@@ -24,12 +24,21 @@ prepared_query_benchmark :: proc(t: ^testing.T) {
 	defer search_context_destroy(&search)
 	items := make([]Query_Benchmark_Item, QUERY_BENCHMARK_CANDIDATES)
 	defer delete(items)
-	for &item in items {
-		item.values = {
-			"voice warmup routine",
-			"timed transcript segment",
-			"command palette action",
-			"exercise playback control",
+	for &item, i in items {
+		if i % 100 == 0 {
+			item.values = {
+				"žltý warmup 😀 routine",
+				"timed transcript segment",
+				"command palette action",
+				"exercise playback control",
+			}
+		} else {
+			item.values = {
+				"voice warmup routine",
+				"timed transcript segment",
+				"command palette action",
+				"exercise playback control",
+			}
 		}
 	}
 	keys := []Key(Query_Benchmark_Item){{getter=query_benchmark_values}}
@@ -49,6 +58,7 @@ prepared_query_benchmark :: proc(t: ^testing.T) {
 		scratch,
 	)
 	testing.expect_value(t, search_error, Search_Error.None)
+	testing.expect_value(t, len(ranked), QUERY_BENCHMARK_CANDIDATES / 100)
 	elapsed := time.since(started)
 	fmt.printf(
 		"[query-benchmark] candidates=%d extracted_values=%d scratch_bytes=%d elapsed_ns=%d matches=%d\n",

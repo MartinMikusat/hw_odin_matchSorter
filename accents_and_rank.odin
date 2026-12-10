@@ -1,5 +1,5 @@
-// Role: Allocation-free accent stripping and fast string ranking primitives for match_sorter.
-// Wiring: Shared by high-level `match_*` callers and SoA / incremental callers such as `hw_delta_support`.
+// Role: Allocation-free accent stripping and fast string ranking primitives.
+// Wiring: Used directly by SoA / incremental callers (e.g. `hw_delta_support`) and internally by `match_sorter.odin`.
 package match_sorter
 
 import "core:strings"
@@ -7,10 +7,26 @@ import "core:unicode/utf8"
 
 // remove_accents_into writes `value` with diacritics and accented Latin/Cyrillic
 // characters folded to base characters into caller-provided `buffer`. Returns
-// `ok = false` if `buffer` is too small.
+// `ok = false` if `value` contains invalid UTF-8 or if `buffer` is too small.
 remove_accents_into :: proc(value: string, buffer: []u8) -> (normalized: string, ok: bool) {
 	write_index := 0
-	for current_rune in value {
+	offset := 0
+	for offset < len(value) {
+		b := value[offset]
+		if b < 0x80 {
+			if write_index >= len(buffer) {
+				return "", false
+			}
+			buffer[write_index] = b
+			write_index += 1
+			offset += 1
+			continue
+		}
+		current_rune, width := utf8.decode_rune(value[offset:])
+		if current_rune == utf8.RUNE_ERROR && width == 1 {
+			return "", false
+		}
+		offset += width
 		if replacement, mapped := accent_replacement(current_rune); mapped {
 			if len(replacement) > len(buffer) - write_index {
 				return "", false
@@ -19,28 +35,49 @@ remove_accents_into :: proc(value: string, buffer: []u8) -> (normalized: string,
 			write_index += len(replacement)
 			continue
 		}
-		encoded, width := utf8.encode_rune(current_rune)
-		if width > len(buffer) - write_index {
+		encoded, enc_width := utf8.encode_rune(current_rune)
+		if enc_width > len(buffer) - write_index {
 			return "", false
 		}
-		copy(buffer[write_index:], encoded[:width])
-		write_index += width
+		copy(buffer[write_index:], encoded[:enc_width])
+		write_index += enc_width
 	}
 	return string(buffer[:write_index]), true
 }
 
-// remove_accents returns a newly allocated string with accents stripped.
+// remove_accents returns an exact-sized newly allocated string with accents stripped,
+// owned by `allocator`. Returns `""` on empty or invalid UTF-8 input.
 remove_accents :: proc(value: string, allocator := context.temp_allocator) -> string {
-	buf := make([]u8, max(1, len(value) * 2), allocator)
+	if len(value) == 0 {
+		return ""
+	}
+	stack_buf: [512]u8
+	if len(value) <= len(stack_buf) {
+		if normalized, ok := remove_accents_into(value, stack_buf[:]); ok {
+			return strings.clone(normalized, allocator)
+		}
+		if !valid_utf8(value) {
+			return ""
+		}
+	}
+	if !valid_utf8(value) {
+		return ""
+	}
+	// Valid UTF-8 accent stripping never exceeds input byte length (every 2-byte
+	// replacement comes from a >= 2-byte UTF-8 rune, and combining marks shrink).
+	buf := make([]u8, len(value), context.temp_allocator)
 	normalized, ok := remove_accents_into(value, buf)
 	if !ok {
-		delete(buf, allocator)
-		buf = make([]u8, max(1, len(value) * 4), allocator)
-		normalized, _ = remove_accents_into(value, buf)
+		buf = make([]u8, len(value) * 2, context.temp_allocator)
+		normalized, ok = remove_accents_into(value, buf)
+		if !ok {
+			return ""
+		}
 	}
-	return normalized
+	return strings.clone(normalized, allocator)
 }
 
+@(private)
 accent_replacement :: proc(value: rune) -> (replacement: string, mapped: bool) {
 	switch value {
 	case 0x0300..=0x036f:
@@ -91,9 +128,9 @@ accent_replacement :: proc(value: rune) -> (replacement: string, mapped: bool) {
 		return "K", true
 	case 'ķ', 'ḱ', 'ǩ':
 		return "k", true
-	case 'Ĺ', 'Ļ', 'Ľ', 'Ŀ':
+	case 'Ĺ', 'Ļ', 'Ľ', 'Ŀ', 'Ł':
 		return "L", true
-	case 'ĺ', 'ļ', 'ľ', 'ŀ', 'Ł', 'ł':
+	case 'ĺ', 'ļ', 'ľ', 'ŀ', 'ł':
 		return "l", true
 	case 'Ḿ':
 		return "M", true
@@ -168,31 +205,49 @@ accent_replacement :: proc(value: rune) -> (replacement: string, mapped: bool) {
 }
 
 // rank_value computes the match-sorter 0..7 rank of `value` against `term`.
-// ASCII inputs are folded byte-wise with zero allocations; non-ASCII inputs
-// use rune-exact ranking (stack-buffered for normal string lengths).
+// Pure ASCII inputs fold byte-wise with zero allocations; non-ASCII inputs
+// validate UTF-8 and decode/lower directly into stack rune buffers (zero
+// allocations up to 256 runes). Invalid UTF-8 returns `NO_MATCH`.
 rank_value :: proc(value, term: string) -> Ranking {
+	v_non_ascii := has_non_ascii(value)
+	t_non_ascii := has_non_ascii(term)
+	if (v_non_ascii && !valid_utf8(value)) || (t_non_ascii && !valid_utf8(term)) {
+		return NO_MATCH
+	}
 	if value == term {
 		return CASE_SENSITIVE_EQUAL
 	}
 	if len(term) == 0 {
 		return STARTS_WITH
 	}
-	if !has_non_ascii(value) && !has_non_ascii(term) {
+	if !v_non_ascii && !t_non_ascii {
 		return rank_lowered_ascii(value, term)
 	}
-	v := strings.to_lower(value, context.temp_allocator)
-	t := strings.to_lower(term, context.temp_allocator)
-	return rank_lowered_unicode(v, t)
+	v_stack: [STACK_RUNE_LIMIT]rune
+	t_stack: [STACK_RUNE_LIMIT]rune
+	v_runes := decode_lower_runes(value, &v_stack, context.temp_allocator)
+	t_runes := decode_lower_runes(term, &t_stack, context.temp_allocator)
+	return rank_lowered_runes(v_runes, t_runes)
 }
 
 // rank_lowered computes the match-sorter rank when `value` and `term` are
 // already lower-cased (or ASCII). Pure ASCII inputs perform zero allocations
-// and zero copies; non-ASCII inputs use rune-exact ranking.
+// and zero copies; non-ASCII inputs validate UTF-8 and use stack-buffered
+// rune-exact ranking (zero allocations up to 256 runes).
 rank_lowered :: proc(value, term: string) -> Ranking {
-	if !has_non_ascii(value) && !has_non_ascii(term) {
+	v_non_ascii := has_non_ascii(value)
+	t_non_ascii := has_non_ascii(term)
+	if !v_non_ascii && !t_non_ascii {
 		return rank_lowered_ascii(value, term)
 	}
-	return rank_lowered_unicode(value, term)
+	if (v_non_ascii && !valid_utf8(value)) || (t_non_ascii && !valid_utf8(term)) {
+		return NO_MATCH
+	}
+	v_stack: [STACK_RUNE_LIMIT]rune
+	t_stack: [STACK_RUNE_LIMIT]rune
+	v_runes := decode_lower_runes(value, &v_stack, context.temp_allocator)
+	t_runes := decode_lower_runes(term, &t_stack, context.temp_allocator)
+	return rank_lowered_runes(v_runes, t_runes)
 }
 
 @(private)
@@ -200,16 +255,24 @@ rank_lowered_ascii :: proc(value, term: string) -> Ranking {
 	if len(term) > len(value) {
 		return NO_MATCH
 	}
-	if equal_folded(value, term) {
+	if len(term) == 0 {
+		return EQUAL if len(value) == 0 else STARTS_WITH
+	}
+	first := index_of_folded(value, term, 0)
+	if len(value) == len(term) && first == 0 {
 		return EQUAL
 	}
-	if starts_with_folded(value, term) {
+	if first == 0 {
 		return STARTS_WITH
 	}
-	if word_starts_with_folded(value, term) {
-		return WORD_STARTS_WITH
-	}
-	if contains_folded(value, term) {
+	if first >= 0 {
+		index := first
+		for index >= 0 {
+			if index > 0 && value[index - 1] == ' ' {
+				return WORD_STARTS_WITH
+			}
+			index = index_of_folded(value, term, index + 1)
+		}
 		return CONTAINS
 	}
 	if len(term) == 1 {
@@ -219,40 +282,6 @@ rank_lowered_ascii :: proc(value, term: string) -> Ranking {
 		return ACRONYM
 	}
 	return closeness_rank_folded(value, term)
-}
-
-@(private="file")
-rank_lowered_unicode :: proc(value, term: string) -> Ranking {
-	v_count := utf8.rune_count_in_string(value)
-	t_count := utf8.rune_count_in_string(term)
-	if t_count > v_count {
-		return NO_MATCH
-	}
-	v_stack: [STACK_RUNE_LIMIT]rune
-	t_stack: [STACK_RUNE_LIMIT]rune
-	v_runes: []rune
-	t_runes: []rune
-	if v_count <= STACK_RUNE_LIMIT {
-		n := 0
-		for r in value {
-			v_stack[n] = r
-			n += 1
-		}
-		v_runes = v_stack[:n]
-	} else {
-		v_runes = utf8.string_to_runes(value, context.temp_allocator)
-	}
-	if t_count <= STACK_RUNE_LIMIT {
-		n := 0
-		for r in term {
-			t_stack[n] = r
-			n += 1
-		}
-		t_runes = t_stack[:n]
-	} else {
-		t_runes = utf8.string_to_runes(term, context.temp_allocator)
-	}
-	return rank_lowered_runes(v_runes, t_runes)
 }
 
 @(private)
@@ -274,55 +303,31 @@ has_non_ascii :: proc(value: string) -> bool {
 }
 
 @(private="file")
-equal_folded :: proc(left, right: string) -> bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for i in 0 ..< len(left) {
-		if fold_ascii(left[i]) != fold_ascii(right[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-@(private="file")
-starts_with_folded :: proc(value, prefix: string) -> bool {
-	if len(prefix) > len(value) {
-		return false
-	}
-	return equal_folded(value[:len(prefix)], prefix)
-}
-
-@(private="file")
-contains_folded :: proc(value, needle: string) -> bool {
+index_of_folded :: proc(haystack, needle: string, start: int) -> int {
 	if len(needle) == 0 {
-		return true
+		return start if start <= len(haystack) else -1
 	}
-	if len(needle) > len(value) {
-		return false
+	if len(needle) > len(haystack) {
+		return -1
 	}
-	last_start := len(value) - len(needle)
-	for start in 0 ..= last_start {
-		if equal_folded(value[start:start + len(needle)], needle) {
-			return true
+	first := fold_ascii(needle[0])
+	limit := len(haystack) - len(needle)
+	for index := start; index <= limit; index += 1 {
+		if fold_ascii(haystack[index]) != first {
+			continue
+		}
+		matched := true
+		for offset := 1; offset < len(needle); offset += 1 {
+			if fold_ascii(haystack[index + offset]) != fold_ascii(needle[offset]) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return index
 		}
 	}
-	return false
-}
-
-@(private="file")
-word_starts_with_folded :: proc(value, term: string) -> bool {
-	if len(term) == 0 || len(term) + 1 > len(value) {
-		return false
-	}
-	last_start := len(value) - len(term)
-	for start in 1 ..= last_start {
-		if value[start - 1] == ' ' && equal_folded(value[start:start + len(term)], term) {
-			return true
-		}
-	}
-	return false
+	return -1
 }
 
 @(private="file")
@@ -365,16 +370,16 @@ acronym_contains_folded :: proc(value, term: string) -> bool {
 
 @(private="file")
 closeness_rank_folded :: proc(value, term: string) -> Ranking {
-	if len(term) == 0 {
-		return MATCHES
+	if len(term) < 2 {
+		return NO_MATCH
 	}
-	matching_count := 0
 	value_index := 0
 	first_index := -1
 	for term_index in 0 ..< len(term) {
+		target := fold_ascii(term[term_index])
 		found_index := -1
 		for search_index in value_index ..< len(value) {
-			if fold_ascii(value[search_index]) == fold_ascii(term[term_index]) {
+			if fold_ascii(value[search_index]) == target {
 				found_index = search_index
 				break
 			}
@@ -385,12 +390,11 @@ closeness_rank_folded :: proc(value, term: string) -> Ranking {
 		if first_index < 0 {
 			first_index = found_index
 		}
-		matching_count += 1
 		value_index = found_index + 1
 	}
 	spread := value_index - first_index - 1
 	if spread <= 0 {
 		return NO_MATCH
 	}
-	return MATCHES + (Ranking(matching_count) / Ranking(len(term))) / Ranking(spread)
+	return MATCHES + 1.0 / Ranking(spread)
 }
